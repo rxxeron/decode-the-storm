@@ -24,6 +24,7 @@ P = {
     "ew": 0.00027,     # points per unit of useful work
     "margin": 3.0,     # battery kept in reserve on every segment
     "marginf": 0.04,   # plus this share of the segment's energy
+    "stormf": 1.12,    # extra reserve on legs that cross a storm
     "nfz_pts": 7.0,    # points lost per no-fly-zone hit
     "iters": 26,       # local-search rounds per tick
     "prior": 45000.0,  # expected total order value on a map
@@ -386,7 +387,11 @@ class SkyFleetController:
                 break
         for pos in self.storms:
             cx, cy, cr = pos[k + n // 2]
-            if seg_hits(x, y, ex, ey, cx, cy, cr + 5.0):
+            if hypot(cx - 0.5 * (x + ex), cy - 0.5 * (y + ey)) > 0.5 * rem + cr + 5.0 * n + 25.0:
+                continue
+            al = ((cx - x) * ux + (cy - y) * uy) / rem  # where along the leg we pass the storm
+            cx, cy, cr = pos[k + int(n * min(1.0, max(0.0, al)))]
+            if seg_hits(x, y, ex, ey, cx, cy, cr + (22.0 if self.exact else 5.0)):
                 hit = (hit or []) + [(cx, cy, cr + 5.0, False)]
         en = n * (D.base + 0.12 * load) + 0.035 * rem
         if hit is None:
@@ -398,6 +403,8 @@ class SkyFleetController:
                 f, _ = self.best_fly(D, x, y, k, tx, ty, r, 0.0)
                 if f is None:
                     f = 0
+                elif f[1] > 1.25 * (f[0] * D.base + 0.035 * f[0] * D.speed):  # goes through a storm: surges can grow
+                    f = (f[0], f[1] * P["stormf"], f[2], f[3], f[4])
                 self.legs[key] = f
             if f == 0:
                 return None
@@ -525,7 +532,10 @@ class SkyFleetController:
             back = max(0.0, (END - q) * 0.6) + 0.5
             if back < f[1]:
                 f = (max(0, END - q), back, x, y, 0)
-        need = (e + f[1]) * (1.0 + P["marginf"]) + P["margin"]
+        if dock is None:
+            need = (e + f[1]) * 1.01 + 1.2
+        else:
+            need = (e + f[1]) * (1.0 + P["marginf"]) + P["margin"]
         if e + f[1] < 1e-6:
             need = 0.0
         c = 0
