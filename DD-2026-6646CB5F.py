@@ -728,11 +728,13 @@ class SkyFleetController:
                         if first is None:
                             first = ("goto", g[7], g[6])
                         used += g[5]
+                        total += g[0]
                         g = g2
                     if first is None:
                         first = ("goto", g[7], h)
                     x, y, k, b = g[2], g[3], g[1], g[4]
                     used += g[5]
+                    total += g[0]  # no-fly hits on the way to the pickup
                 load = 0.0
                 for o in seq:
                     load += o["weight"]
