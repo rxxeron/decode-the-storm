@@ -15,7 +15,7 @@ import math
 import random
 
 P = {
-    "mu": 0.05,        # points a tick of drone time is worth (opportunity cost)
+    "mu": 0.065,       # points a tick of drone time is worth (opportunity cost)
     "kS": 1.0,         # ... scaled per class: Heavies are scarce, Scouts are not
     "kR": 1.0,
     "kH": 1.0,
@@ -25,6 +25,7 @@ P = {
     "margin": 3.0,     # battery kept in reserve on every segment
     "marginf": 0.04,   # plus this share of the segment's energy
     "stormf": 1.12,    # extra reserve on legs that cross a storm
+    "storma": 7.0,     # extra battery wanted at launch when a storm is near the route
     "nfz_pts": 7.0,    # points lost per no-fly-zone hit
     "iters": 26,       # local-search rounds per tick
     "prior": 45000.0,  # expected total order value on a map
@@ -43,7 +44,7 @@ P = {
     "recon": 22.0,     # longest detour accepted for a recon scan
     "maxseq": 5,
     "trips": 3,        # trips planned ahead per drone
-    "disc": 0.014,       # how fast planned value fades with distance into the future
+    "disc": 0.01,       # how fast planned value fades with distance into the future
     "cap": 900,        # trip simulations allowed per tick (keeps CPU bounded)
 }
 
@@ -131,6 +132,7 @@ class SkyFleetController:
         self.legs = {}
         self.sig = None
         self.fails = 0
+        self.risky = False
 
     # --------------------------------------------------------------- forecast
     def forecast(self, state):
@@ -187,7 +189,7 @@ class SkyFleetController:
                     y = 2000 - y
                     vy = -abs(vy)
                 r = base
-                if mode != "C" and t0 <= k <= t0 + 50:
+                if mode != "C" and t0 <= k <= max(t0 + 50, t + 12):
                     r = base + (target - base) * min(1.0, (k - t0) / 5.0)
                 pos[k] = (x, y, r)
             storms.append(pos)
@@ -397,6 +399,7 @@ class SkyFleetController:
             cx, cy, cr = pos[k + int(n * min(1.0, max(0.0, al)))]
             if seg_hits(x, y, ex, ey, cx, cy, cr + (22.0 if self.exact else 5.0)):
                 hit = (hit or []) + [(cx, cy, cr + 5.0, False)]
+                self.risky = True
         en = n * (D.base + 0.12 * load) + 0.035 * rem
         if hit is None:
             return n, en, ex, ey, 0
@@ -534,6 +537,7 @@ class SkyFleetController:
                     k = o["spawn_tick"]
         k0 = k + (1 if need_load else 0)
         q = k0
+        self.risky = False
         e = 0.0
         hits = 0
         times = []
@@ -566,6 +570,8 @@ class SkyFleetController:
             need = (e + f[1]) * 1.01 + 1.2
         else:
             need = (e + f[1]) * (1.0 + P["marginf"]) + P["margin"]
+            if self.risky:  # storms move and grow: launch with more in the tank
+                need = max(need, min(D.bmax, need + P["storma"]))
         if e + f[1] < 1e-6:
             need = 0.0
         c = 0
@@ -580,7 +586,7 @@ class SkyFleetController:
 
     def trip(self, D, x, y, k, b, dock, seq, load, end, need_load):
         """Cached trip_raw: most candidate routes share their first trips."""
-        key = (D.cls, x, y, k, b, dock, load, end, need_load) + tuple([o["id"] for o in seq])
+        key = (D.cls, x, y, k, b, dock, load, end, need_load, self.exact) + tuple([o["id"] for o in seq])
         r = self.memo.get(key, 0)
         if r == 0:
             self.work += 1
@@ -805,7 +811,10 @@ class SkyFleetController:
                     planned.update(o["id"] for o in s)
             v = self.score(D, r)
             if D.cargo and len(D.cargo) > 1:
-                v, r = self.reorder(D, r, v)
+                self.exact = True  # settle the drop order on exact flight times, not estimates
+                _, r = self.reorder(D, r, self.score(D, r))
+                self.exact = False
+                v = self.score(D, r)
             if v <= BAD / 2 and len(r) > (1 if D.cargo else 0):
                 for h, s in r:
                     if h is not None:
@@ -878,7 +887,7 @@ class SkyFleetController:
         for p in itertools.permutations(seq):
             q = [(None, list(p))] + r[1:]
             g = self.score(D, q)
-            if g > best + 1e-6:
+            if g > best + 0.15:
                 best, br = g, q
         return best, br
 
