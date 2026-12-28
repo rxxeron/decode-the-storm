@@ -27,7 +27,7 @@ P = {
     "stormf": 1.12,    # extra reserve on legs that cross a storm
     "storma": 7.0,     # extra battery wanted at launch when a storm is near the route
     "nfz_pts": 7.0,    # points lost per no-fly-zone hit
-    "iters": 10,       # local-search rounds per tick
+    "iters": 20,       # local-search rounds per tick
     "prior": 45000.0,  # expected total order value on a map
     "endgame": 200.0,  # time value fades out after this tick
     "stop": 1.0,       # fixed cost per trip, discourages needless launches
@@ -43,7 +43,7 @@ P = {
     "recon": 22.0,     # longest detour accepted for a recon scan
     "quiet": 1,        # local-search rounds on ticks where nothing changed
     "ecap": 700,       # route scorings after which the search stops for this tick
-    "budget": 43000,   # route scorings per game before the search is throttled
+    "budget": 86000,   # route scorings per game before the search is throttled
     "maxseq": 5,
     "trips": 3,        # trips planned ahead per drone
     "zfix": 1,
@@ -65,8 +65,8 @@ SPECS = {  # speed, payload, battery, base drain, sensor, cost
     "HEAVY": (22.0, 16.0, 155.0, 1.5, 80.0, 150),
 }
 PW = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL": 4.0}
-R_DROP = 19.6
-R_DOCK = 24.6
+R_DROP = 19.9
+R_DOCK = 24.9
 END = 240
 BAD = -1e9
 hypot = math.hypot
