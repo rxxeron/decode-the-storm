@@ -36,30 +36,27 @@ P = {
     "lean": 0,
     "eps": 0.1,         # smallest predicted gain worth changing the plan for
     "hs": 0.7,         # penalty for a Heavy trip with nothing heavy on board
-    "rs": 0.0,         # same for Runner trips a Scout could do
-    "endv": 0.0,       # bonus for finishing a route at a busy hub
     "idle": 0,         # move idle drones toward demand
     "decay": 0.4,      # how fast extra cover at a hub loses value
     "shift": 0.04,     # discount per tick of repositioning flight
     "recon": 22.0,     # longest detour accepted for a recon scan
     "quiet": 1,        # local-search rounds on ticks where nothing changed
     "ecap": 700,       # route scorings after which the search stops for this tick
-    "budget": 60000,   # route scorings per game before the search is throttled
+    "budget": 43000,   # route scorings per game before the search is throttled
     "maxseq": 5,
     "trips": 3,        # trips planned ahead per drone
     "zfix": 1,
     "padrule": 1,      # pads go to drones with a trip waiting first
-    "padq": 0.0,
     "place": 0,
-    "dmode": 0,
-    "disc2": 0.01,
-    "dfree": 0,
     "idrop": 0.0,      # how fast an idle drone lowers its asking price
     "ifloor": 0.4,
     "iwait": 1,
     "disc": 0.01,       # how fast planned value fades with distance into the future
     "cap": 900,        # trip simulations allowed per tick (keeps CPU bounded)
 }
+
+K_MARGIN, K_MARGINF, K_STORMA = P["margin"], 1.0 + P["marginf"], P["storma"]
+K_NFZ, K_STOP, K_HS, K_EB, K_DISC = P["nfz_pts"], P["stop"], P["hs"], P["eb"], P["disc"]
 
 SPECS = {  # speed, payload, battery, base drain, sensor, cost
     "SCOUT": (42.0, 4.0, 85.0, 0.9, 160.0, 80),
@@ -155,7 +152,6 @@ class SkyFleetController:
         self.asked = {}
         self.last = None
         self.spent = 0
-        self.queue = {}
         self.demand = {h: [500.0, 300.0, 300.0] for h in self.hub_ids}  # value seen per hub by cargo size
         self.legs = {}
         self.sky = None
@@ -300,7 +296,11 @@ class SkyFleetController:
                     continue
                 obs.append((cx, cy, cr + 5.0))
         ex, ey = x + ux * go, y + uy * go
-        hit = [o for o in obs if seg_hits(x, y, ex, ey, o[0], o[1], o[2])]
+        hit = False
+        for cx, cy, cr in obs:
+            if hypot(cx - x, cy - y) <= go + cr + 0.01 and seg_hits(x, y, ex, ey, cx, cy, cr):
+                hit = True
+                break
         if hit:
             best = None
             base = math.atan2(uy, ux)
@@ -328,7 +328,7 @@ class SkyFleetController:
                     qx, qy = x + hx * far, y + hy * far
                     for (ox, oy, orr) in obs:
                         if ox != cx or oy != cy:
-                            if seg_hits(x, y, qx, qy, ox, oy, orr - 0.5):
+                            if hypot(ox - x, oy - y) <= far + orr and seg_hits(x, y, qx, qy, ox, oy, orr - 0.5):
                                 cost += 400.0
                             elif seg_hits(px, py, tx, ty, ox, oy, orr - 6):
                                 cost += 0.6 * orr
@@ -382,27 +382,60 @@ class SkyFleetController:
         return nx, ny, e, hit
 
     def fly(self, D, x, y, k, tx, ty, r, load, avoid):
-        """Tick-by-tick leg -> (ticks, energy, x, y, nfz_hits)."""
+        """Tick-by-tick leg with the engine's MOVE physics -> (ticks, energy, x, y, nfz_hits)."""
         n = 0
         en = 0.0
         hits = 0
+        storms = self.storms
+        zones = self.zlist
+        wind = self.wind
+        base = D.base
         while hypot(tx - x, ty - y) > r + 0.35:
             if n >= 60 or k >= END + 60:
                 return None
             sp = D.speed
-            for pos in self.storms:
-                cx, cy, cr = pos[k]
-                if hypot(x - cx, y - cy) <= cr:
+            slow = False
+            near = []
+            for pos in storms:
+                c = pos[k]
+                gap = hypot(x - c[0], y - c[1]) - c[2]
+                if gap <= 0.0 and not slow:
                     sp *= 0.55
-                    break
-            for (cx, cy, cr, a, e) in self.zlist:
-                if a <= k <= e and hypot(x - cx, y - cy) <= cr:
-                    sp *= 0.5
-                    break
+                    slow = True
+                if gap <= 75.0:  # no move is longer than this, so farther storms cannot matter
+                    near.append(c)
+            slow = False
+            live = []
+            for z in zones:
+                if z[3] <= k <= z[4]:
+                    gap = hypot(x - z[0], y - z[1]) - z[2]
+                    if gap <= 0.0 and not slow:
+                        sp *= 0.5
+                        slow = True
+                    if gap <= 75.0:
+                        live.append(z)
             ax, ay = self.aim(x, y, k, tx, ty, r, sp, avoid)
-            x, y, e, h = self.step(x, y, k, ax, ay, D, load)
+            dx, dy = ax - x, ay - y
+            dd = hypot(dx, dy)
+            wx, wy = wind[k]
+            if dd > 1e-6:
+                f = min(dd, sp) / dd
+                nx, ny = x + dx * f + wx, y + dy * f + wy
+            else:
+                nx, ny = x + wx, y + wy
+            nx, ny = min(1000.0, max(0.0, nx)), min(1000.0, max(0.0, ny))
+            e = base + 0.035 * hypot(nx - x, ny - y) + 0.12 * load
+            for cx, cy, cr in near:
+                if seg_hits(x, y, nx, ny, cx, cy, cr + 0.3):
+                    e *= 2.4
+                    break
+            for z in live:
+                if seg_hits(x, y, nx, ny, z[0], z[1], z[2] + 0.05):
+                    e += 6.0
+                    hits += 1
+                    break
+            x, y = nx, ny
             en += e
-            hits += h
             n += 1
             k += 1
         return n, en, x, y, hits
@@ -472,14 +505,18 @@ class SkyFleetController:
         ex, ey = x + ux * rem, y + uy * rem
         hit = None
         t2 = k + n
+        midx, midy, half = 0.5 * (x + ex), 0.5 * (y + ey), 0.5 * rem
         for z in self.zlist:
-            if z[3] <= t2 + 1 and z[4] >= k - 1 and seg_hits(x, y, ex, ey, z[0], z[1], z[2] + 3.0):
-                hit = [(z[0], z[1], z[2] + 3.0, z)]
-                break
+            if z[3] <= t2 + 1 and z[4] >= k - 1:
+                mx, my = z[0] - midx, z[1] - midy
+                far = half + z[2] + 3.5
+                if mx * mx + my * my <= far * far and seg_hits(x, y, ex, ey, z[0], z[1], z[2] + 3.0):
+                    hit = [(z[0], z[1], z[2] + 3.0, z)]
+                    break
         for pos in self.storms:
             cx, cy, cr = pos[k + n // 2]
-            mx, my = cx - 0.5 * (x + ex), cy - 0.5 * (y + ey)
-            far = 0.5 * rem + cr + 5.0 * n + 25.0
+            mx, my = cx - midx, cy - midy
+            far = half + cr + 5.0 * n + 25.0
             if mx * mx + my * my > far * far:
                 continue
             al = ((cx - x) * ux + (cy - y) * uy) / rem  # where along the leg we pass the storm
@@ -606,12 +643,6 @@ class SkyFleetController:
         n = ceil(amount / 9.0 - 1e-6)
         if n <= 0:
             return 0
-        if P["padq"] and h in self.queue:
-            q = self.queue[h]
-            m = sum(1 for i, w in q if i != self.who and w > k - self.t)
-            if m >= self.pads[h]:
-                w = sum(max(0, w - (k - self.t)) for i, w in q if i != self.who) / self.pads[h]
-                n += int(P["padq"] * w * (m + 1 - self.pads[h]) / m)
         end = k + n
         for a, e in self.outs[h]:
             if e < k:
@@ -640,33 +671,29 @@ class SkyFleetController:
                 g = 700.0 + 60.0 * (dl - k) / max(1, dl - o["spawn_tick"])
         else:
             g = 225.0
-        if P["dmode"]:  # later departures are likelier to change; a long flight that leaves now is not
-            far = max(0.35, 1.0 - P["disc2"] * max(0, loaded - self.t - P["dfree"]))
-        else:
-            far = max(0.35, 1.0 - P["disc"] * max(0, k - self.t - 8))
+        far = k - self.t - 8  # later plans are likelier to change
+        far = max(0.35, 1.0 - K_DISC * far) if far > 0 else 1.0
         return (v * g * self.unit + o["work"] * self.ew) * far
 
     def segment(self, D, x, y, k, b, dock, seq, load, end, need_load):
         """One hop chain: (load) -> drops -> end hub. Returns None if the battery cannot do it."""
-        if need_load and seq:
-            for o in seq:
-                if o["spawn_tick"] > k:
-                    k = o["spawn_tick"]
-        k0 = k + (1 if need_load else 0)
+        k0 = k + 1 if need_load else k
         q = k0
         self.risky = False
         e = 0.0
         hits = 0
         times = []
+        leg = self.leg
+        zlist = self.zlist
         for o in seq:
-            f = self.leg(D, x, y, q, o["x"], o["y"], R_DROP, load)
+            f = leg(D, x, y, q, o["x"], o["y"], R_DROP, load)
             if f is None:
                 return None
-            q += f[0]
-            e += f[1] + 0.3
-            hits += f[4]
-            x, y = f[2], f[3]
-            for z in self.zlist:  # dropping inside an active zone is a violation too
+            n, de, x, y, h = f
+            q += n
+            e += de + 0.3
+            hits += h
+            for z in zlist:  # dropping inside an active zone is a violation too
                 if z[3] <= q <= z[4] and hypot(z[0] - x, z[1] - y) <= z[2]:
                     hits += 1
                     e += 6.0
@@ -676,7 +703,7 @@ class SkyFleetController:
         if end is None:
             end = self.end_hub(D, x, y, q)
         hx, hy = self.hubs[end]
-        f = self.leg(D, x, y, q, hx, hy, R_DOCK, load)
+        f = leg(D, x, y, q, hx, hy, R_DOCK, load)
         if f is None:
             return None
         if q + f[0] >= END and seq:
@@ -686,15 +713,15 @@ class SkyFleetController:
         if dock is None:
             need = (e + f[1]) * 1.01 + 1.2
         else:
-            need = (e + f[1]) * (1.0 + P["marginf"]) + P["margin"]
+            need = (e + f[1]) * K_MARGINF + K_MARGIN
             if self.risky:  # storms move and grow: launch with more in the tank
-                need = max(need, min(D.bmax, need + P["storma"]))
+                need = max(need, min(D.bmax, need + K_STORMA))
         if e + f[1] < 1e-6:
             need = 0.0
         c = 0
         if need > b:
             if dock is None or need > D.bmax:
-                if not (dock is not None and need - P["margin"] <= D.bmax and b >= D.bmax - 0.01):
+                if not (dock is not None and need - K_MARGIN <= D.bmax and b >= D.bmax - 0.01):
                     return None
             else:
                 c = self.charge_ticks(dock, k, need - b)
@@ -703,7 +730,7 @@ class SkyFleetController:
 
     def trip(self, D, x, y, k, b, dock, seq, load, end, need_load):
         """Cached trip_raw: most candidate routes share their first trips."""
-        key = (D.cls, x, y, k, b, dock, load, end, need_load, self.exact, self.who if P["padq"] else 0) + tuple([o["id"] for o in seq])
+        key = (D.cls, x, y, k, b, dock, load, end, need_load, self.exact, *[o["id"] for o in seq])
         r = self.memo.get(key, 0)
         if r == 0:
             self.work += 1
@@ -720,7 +747,7 @@ class SkyFleetController:
         elif s is None and seq:
             s = self.segment(D, x, y, k, b, dock, seq, load, self.near_hub(seq[-1]["x"], seq[-1]["y"]), need_load)
         if s is not None:
-            val = -s[7] * P["nfz_pts"]
+            val = -s[7] * K_NFZ
             for o, tt in zip(seq, s[1]):
                 val += self.worth(o, tt + s[0], s[9])
             return val, s[2], s[3], s[4], s[5], s[6], s[8], (s[0], s[10], None, 0)
@@ -752,14 +779,14 @@ class SkyFleetController:
                     z = self.segment(D, a[3], a[4], a[2], a[5], m, tail, hl, None, False)
                     if z is None:
                         continue
-                    val = -(a[7] + z[7]) * P["nfz_pts"]
+                    val = -(a[7] + z[7]) * K_NFZ
                     for o, tt in zip(head, a[1]):
                         val += self.worth(o, tt + a[0], a[9])
                     for o, tt in zip(tail, z[1]):
                         val += self.worth(o, tt + z[0], a[9])
                     r = (val, z[2], z[3], z[4], z[5], a[6] + z[6], z[8], (a[0], a[10], m, j))
                 else:
-                    val = -a[7] * P["nfz_pts"]
+                    val = -a[7] * K_NFZ
                     for o, tt in zip(head, a[1]):
                         val += self.worth(o, tt + a[0], a[9])
                     r = (val, a[2], a[3], a[4], a[5], a[6], a[8], (a[0], a[10], m, j))
@@ -769,7 +796,6 @@ class SkyFleetController:
         return best[1] if best else None
 
     def score(self, D, route, want=False):
-        self.who = D.id
         return self.score_raw(D, route, want)
 
     def score_raw(self, D, route, want=False):
@@ -816,13 +842,13 @@ class SkyFleetController:
                 if r is None:
                     return (BAD, None) if want else BAD
                 step = ("load", r[7])
-                total -= P["stop"] * D.mu
-                if D.cap > 10.0 and P["hs"]:
-                    if all(o["weight"] <= 7.5 for o in seq):
-                        total -= P["hs"]  # keep Heavies free for cargo only they can lift
-                elif D.cap > 5.0 and P["rs"]:
-                    if all(o["weight"] <= 4.0 for o in seq):
-                        total -= P["rs"]
+                total -= K_STOP * D.mu
+                if D.cap > 10.0:  # keep Heavies free for cargo only they can lift
+                    for o in seq:
+                        if o["weight"] > 7.5:
+                            break
+                    else:
+                        total -= K_HS
             if first is None:
                 first = step
             total += r[0]
@@ -830,9 +856,7 @@ class SkyFleetController:
             used += r[5]
             if want:  # acting: later trips will be re-planned anyway
                 break
-        if P["endv"] and dock is not None:
-            total += P["endv"] * self.pull[D.cls][dock]
-        total -= D.mu * (min(k, END) - self.t) + D.muc * ((D.b - b) / 9.0 + self.wait_power(dock, k)) + P["eb"] * used
+        total -= D.mu * (min(k, END) - self.t) + D.muc * ((D.b - b) / 9.0 + self.wait_power(dock, k)) + K_EB * used
         return (total, first) if want else total
 
     # --------------------------------------------------------------- planning
@@ -1387,20 +1411,7 @@ class SkyFleetController:
                 D.dock = h
             live.append(D)
             self.byid[D.id] = D
-        self.queue = {h: [] for h in self.hub_ids}
-        for D in live:  # who is already parked at each hub and how long they still charge
-            if D.dock and D.b < 0.8 * D.bmax:
-                goal = self.asked.get(D.id, 0.6 * D.bmax) if self.routes.get(D.id) else 0.6 * D.bmax
-                w = ceil(max(0.0, goal - D.b) / 9.0)
-                if w:
-                    self.queue[D.dock].append((D.id, w))
         self.exact = False
-        self.pull = {}
-        fade2 = max(0.0, min(1.0, (205 - t) / 30.0))
-        for c, sp in SPECS.items():
-            u = {h: sum(q for q, w in zip(self.demand[h], (1.0, 7.0, 8.0)) if sp[1] >= w) for h in self.hub_ids}
-            mean = sum(u.values()) / len(u)
-            self.pull[c] = {h: fade2 * (v / mean - 1.0) for h, v in u.items()}
         self.plan(live, orders)
         self.spent += self.evals
         for D in live:  # ticks spent parked with nothing to do
