@@ -15,12 +15,12 @@ import math
 import random
 
 P = {
-    "mu": 0.07,        # points a tick of drone time is worth (opportunity cost)
+    "mu": 0.05,        # points a tick of drone time is worth (opportunity cost)
     "kS": 1.0,         # ... scaled per class: Heavies are scarce, Scouts are not
     "kR": 1.0,
     "kH": 1.0,
-    "mu_c": 0.16,      # same, for ticks spent recharging
-    "eb": 0.011,       # points per unit of battery (energy-efficiency score)
+    "mu_c": 0.08,      # same, for ticks spent recharging
+    "eb": 0.008,       # points per unit of battery (energy-efficiency score)
     "ew": 0.00027,     # points per unit of useful work
     "margin": 3.0,     # battery kept in reserve on every segment
     "marginf": 0.04,   # plus this share of the segment's energy
@@ -30,7 +30,8 @@ P = {
     "prior": 45000.0,  # expected total order value on a map
     "endgame": 200.0,  # time value fades out after this tick
     "stop": 1.0,       # fixed cost per trip, discourages needless launches
-    "mix": None,       # force a fleet (testing only)
+    "share": None,     # force a fleet split (testing only)
+    "airpick": 0,
     "idle": 1.0,       # move idle drones toward demand
     "decay": 0.4,      # how fast extra cover at a hub loses value
     "shift": 0.04,     # discount per tick of repositioning flight
@@ -72,39 +73,29 @@ class SkyFleetController:
         budget = int(config["fleet_budget"])
         size = int(config["max_fleet_size"])
         hubs = config["hubs"]
-        mix = P["mix"] or self.pick_mix(config)
-        left = budget
-        classes = []
-        for c in itertools.cycle(mix):
-            cost = SPECS[c][5]
-            if cost > left or len(classes) >= size:
-                break
-            classes.append(c)
-            left -= cost
-        for c in ("HEAVY", "RUNNER", "SCOUT"):
-            while SPECS[c][5] <= left and len(classes) < size:
-                classes.append(c)
-                left -= SPECS[c][5]
-        # spend leftovers by upgrading
-        for a, b in (("SCOUT", "RUNNER"), ("RUNNER", "HEAVY")):
-            d = SPECS[b][5] - SPECS[a][5]
-            while d <= left and a in classes:
-                classes[classes.index(a)] = b
-                left -= d
-        out = []
-        count = {}
-        for c in sorted(classes, key=lambda q: -SPECS[q][5]):
-            i = count.get(c, 0)
-            count[c] = i + 1
-            out.append((c, i))
+        share = P["share"] or self.pick_share(config)
+        best = None
+        for a in range(size + 1):
+            for b in range(size + 1 - a):
+                for c in range(size + 1 - a - b):
+                    cost = 80 * a + 110 * b + 150 * c
+                    if cost > budget or a + b + c == 0:
+                        continue
+                    gap = abs(80 * a / budget - share[0]) + abs(110 * b / budget - share[1]) + abs(150 * c / budget - share[2])
+                    gap += 1.5 * (budget - cost) / budget
+                    if best is None or gap < best[0] - 1e-9:
+                        best = (gap, a, b, c)
+        _, a, b, c = best
+        out = [("HEAVY", 0)] * c + [("RUNNER", 0)] * b + [("SCOUT", 0)] * a
         n = len(hubs)
         draft = []
         for j, (c, _) in enumerate(out):
             draft.append({"drone_class": c, "home_hub": hubs[j % n]["id"]})
         return draft
 
-    def pick_mix(self, config):
-        return ["RUNNER", "SCOUT", "RUNNER", "SCOUT", "HEAVY"]
+    def pick_share(self, config):
+        """Share of the budget spent on Scouts, Runners and Heavies."""
+        return (0.30, 0.40, 0.30)
 
     # ------------------------------------------------------------------- init
     def __init__(self, config: dict) -> None:
@@ -506,6 +497,10 @@ class SkyFleetController:
 
     def segment(self, D, x, y, k, b, dock, seq, load, end, need_load):
         """One hop chain: (load) -> drops -> end hub. Returns None if the battery cannot do it."""
+        if need_load and seq:
+            for o in seq:
+                if o["spawn_tick"] > k:
+                    k = o["spawn_tick"]
         k0 = k + (1 if need_load else 0)
         q = k0
         e = 0.0
@@ -983,13 +978,13 @@ class SkyFleetController:
         for D in sorted(idle, key=lambda q: (-q.cap, q.id)):
             if D.id in jobs:
                 continue
-            if not D.dock:  # already flying: keep the destination, it was checked at launch
+            if not D.dock and (D.id in self.going or not P["airpick"]):  # keep a destination once chosen
                 h = self.safe_hub(D, self.going.get(D.id))
                 self.going[D.id] = h
                 add(h, D, 1.0)
                 jobs[D.id] = ("shift", h)
                 continue
-            here = D.dock
+            here = D.dock or self.safe_hub(D)
             best = None
             for h in self.hub_ids:
                 u = 0.0
@@ -1004,7 +999,7 @@ class SkyFleetController:
                     if any(a - 8 <= t + n <= e for a, e in self.outs[h]) and D.b < 0.8 * D.bmax:
                         u *= 0.3
                     f = self.leg(D, D.x, D.y, t, hx, hy, R_DOCK, 0.0)
-                    if f is None or f[1] * 1.05 + 4.0 > D.b or f[4] or (D.dock and D.b - f[1] < 0.35 * D.bmax):
+                    if f is None or f[1] * 1.08 + 4.0 > D.b or f[4] or (D.dock and D.b - f[1] < 0.35 * D.bmax):
                         u = -1.0
                 if best is None or u > best[0] + 1e-12:
                     best = (u, h)
