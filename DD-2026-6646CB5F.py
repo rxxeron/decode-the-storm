@@ -1334,6 +1334,7 @@ class SkyFleetController:
                 if g is None or (f[1] + g[1]) * 1.05 + 5.0 > D.b or f[4] + g[4]:
                     continue
                 c = f[0] + 0.5 * g[0] + (6 if D.cls != "SCOUT" else 0)
+                c += 0.5 * self.wait_power(h, int(t + f[0] + g[0]))  # a dark hub at the end makes a scan cost more
                 if best is None or c < best[0]:
                     best = (c, D.id)
             if best and best[0] <= P["recon"]:
