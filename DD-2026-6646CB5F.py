@@ -37,7 +37,7 @@ P = {
     "hs": 0.7,         # penalty for a Heavy trip with nothing heavy on board
     "rs": 0.0,         # same for Runner trips a Scout could do
     "endv": 0.0,       # bonus for finishing a route at a busy hub
-    "idle": 1.0,       # move idle drones toward demand
+    "idle": 0,         # move idle drones toward demand
     "decay": 0.4,      # how fast extra cover at a hub loses value
     "shift": 0.04,     # discount per tick of repositioning flight
     "recon": 22.0,     # longest detour accepted for a recon scan
@@ -401,18 +401,18 @@ class SkyFleetController:
         if hit is None:
             return n, en, ex, ey, 0
         if self.exact:
-            key = (D.cls, int(x), int(y), k, tx, ty)
+            key = (D.cls, int(x), int(y), k, tx, ty, load)
             f = self.legs.get(key)
             if f is None:
-                f, _ = self.best_fly(D, x, y, k, tx, ty, r, 0.0)
+                f, _ = self.best_fly(D, x, y, k, tx, ty, r, load)
                 if f is None:
                     f = 0
-                elif f[1] > 1.25 * (f[0] * D.base + 0.035 * f[0] * D.speed):  # goes through a storm: surges can grow
+                elif f[1] > 1.25 * f[0] * (D.base + 0.12 * load + 0.035 * D.speed):  # goes through a storm: surges can grow
                     f = (f[0], f[1] * P["stormf"], f[2], f[3], f[4])
                 self.legs[key] = f
             if f == 0:
                 return None
-            return f[0], f[1] + f[0] * 0.13 * load, f[2], f[3], f[4]
+            return f
         # planning estimate: tangent-arc-tangent detour, or a straight storm crossing if cheaper
         hits = 0
         add = 0.0
@@ -444,6 +444,23 @@ class SkyFleetController:
                     add += det
         m = math.ceil(add / D.speed) if add > 0.25 * D.speed else 0
         return n + m, en + add / D.speed * (D.base + 0.12 * load) + 0.035 * add, ex, ey, hits
+
+    def hover_cost(self, x, y, k):
+        """Battery needed to hang in the air from tick k until the game ends."""
+        e = 0.3
+        for q in range(k, END):
+            d = 0.6
+            for pos in self.storms:
+                cx, cy, cr = pos[q]
+                if hypot(x - cx, y - cy) <= cr + 2.0:
+                    d = 1.44
+                    break
+            for z in self.zlist:
+                if z[3] <= q <= z[4] and hypot(x - z[0], y - z[1]) <= z[2]:
+                    d += 6.0
+                    break
+            e += d
+        return e
 
     def near_hub(self, x, y):
         best, bd = None, 1e9
@@ -542,7 +559,7 @@ class SkyFleetController:
         if f is None:
             return None
         if q + f[0] >= END and seq:
-            back = max(0.0, (END - q) * 0.6) + 0.5
+            back = self.hover_cost(x, y, q)
             if back < f[1]:
                 f = (max(0, END - q), back, x, y, 0)
         if dock is None:
@@ -874,7 +891,9 @@ class SkyFleetController:
             f, _ = self.best_fly(D, D.x, D.y, self.t, hx, hy, R_DOCK, D.load)
             if f is not None:
                 left = D.b - f[1]
-                opts.append((f[0] + 0.5 * self.wait_power(h, self.t + f[0]) + 6 * f[4] - (3 if h == prefer else 0), -left, h))
+                if h == prefer and left >= 2.5 and not f[4]:
+                    return h
+                opts.append((f[0] + 0.5 * self.wait_power(h, self.t + f[0]) + 6 * f[4], -left, h))
         if not opts:
             return self.near_hub(D.x, D.y)
         ok = [o for o in opts if -o[1] >= 2.5]
@@ -990,11 +1009,12 @@ class SkyFleetController:
             return self.to_hub(D, what, "shift_" + what)
         if D.dock:
             return self.charge(D, D.dock)
-        h = self.safe_hub(D)
+        h = self.safe_hub(D, self.going.get(D.id))
+        self.going[D.id] = h
         hx, hy = self.hubs[h]
         f, _ = self.best_fly(D, D.x, D.y, self.t, hx, hy, R_DOCK, D.load)
         rest = END - self.t
-        if (f is None or f[1] + 1.0 > D.b or f[0] >= rest) and D.b > 0.6 * rest + 0.5:
+        if (f is None or f[1] + 1.0 > D.b or f[0] >= rest) and D.b > self.hover_cost(D.x, D.y, self.t):
             return {"type": "IDLE", "drone_id": D.id, "debug_label": "hover_end"}
         return self.to_hub(D, h, "rtb")
 
@@ -1003,7 +1023,7 @@ class SkyFleetController:
         t = self.t
         jobs = {}
         idle = [D for D in live if not self.routes.get(D.id) and not D.cargo]
-        free = {D.id for D in idle}
+        free = {D.id for D in idle if not D.dock}
         self.going = {i: h for i, h in self.going.items() if i in free}
         if not idle:
             return jobs
