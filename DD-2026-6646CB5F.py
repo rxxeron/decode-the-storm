@@ -15,7 +15,10 @@ import math
 import random
 
 P = {
-    "mu": 0.08,        # points a tick of drone time is worth (opportunity cost)
+    "mu": 0.07,        # points a tick of drone time is worth (opportunity cost)
+    "kS": 1.0,         # ... scaled per class: Heavies are scarce, Scouts are not
+    "kR": 1.0,
+    "kH": 1.0,
     "mu_c": 0.16,      # same, for ticks spent recharging
     "eb": 0.011,       # points per unit of battery (energy-efficiency score)
     "ew": 0.00027,     # points per unit of useful work
@@ -27,7 +30,10 @@ P = {
     "endgame": 200.0,  # time value fades out after this tick
     "stop": 1.0,       # fixed cost per trip, discourages needless launches
     "mix": None,       # force a fleet (testing only)
-    "idle": 1.0,
+    "idle": 1.0,       # move idle drones toward demand
+    "decay": 0.4,      # how fast extra cover at a hub loses value
+    "shift": 0.04,     # discount per tick of repositioning flight
+    "recon": 22.0,     # longest detour accepted for a recon scan
     "maxseq": 5,
     "cap": 900,        # trip simulations allowed per tick (keeps CPU bounded)
 }
@@ -56,7 +62,7 @@ def seg_hits(x1, y1, x2, y2, cx, cy, r):
 
 
 class Drone:
-    __slots__ = ("id", "cls", "speed", "cap", "bmax", "base", "sensor", "x", "y", "b", "cargo", "load", "dock", "dead", "k")
+    __slots__ = ("id", "cls", "speed", "cap", "bmax", "base", "sensor", "x", "y", "b", "cargo", "load", "dock", "dead", "k", "mu")
 
 
 class SkyFleetController:
@@ -114,6 +120,9 @@ class SkyFleetController:
         self.routes = {}
         self.seen = {}
         self.retry = {}
+        self.jobs = {}
+        self.going = {}
+        self.demand = {h: [500.0, 300.0, 300.0] for h in self.hub_ids}  # value seen per hub by cargo size
         self.legs = {}
         self.sig = None
         self.fails = 0
@@ -248,9 +257,14 @@ class SkyFleetController:
                     cost = L + hypot(tx - px, ty - py)
                     if seg_hits(px, py, tx, ty, cx, cy, cr - 6):
                         cost += 0.6 * cr
+                    far = max(L, 1.6 * speed)
+                    qx, qy = x + hx * far, y + hy * far
                     for (ox, oy, orr) in obs:
-                        if (ox != cx or oy != cy) and seg_hits(x, y, px, py, ox, oy, orr - 0.5):
-                            cost += 400.0
+                        if ox != cx or oy != cy:
+                            if seg_hits(x, y, qx, qy, ox, oy, orr - 0.5):
+                                cost += 400.0
+                            elif seg_hits(px, py, tx, ty, ox, oy, orr - 6):
+                                cost += 0.6 * orr
                     if best is None or cost < best[0] - 1e-9:
                         best = (cost, hx, hy, L)
             if best:
@@ -378,7 +392,7 @@ class SkyFleetController:
         if hit is None:
             return n, en, ex, ey, 0
         if self.exact:
-            key = (D.cls, int(x / 14), int(y / 14), k // 4, tx, ty)
+            key = (D.cls, int(x), int(y), k, tx, ty)
             f = self.legs.get(key)
             if f is None:
                 f, _ = self.best_fly(D, x, y, k, tx, ty, r, 0.0)
@@ -427,6 +441,25 @@ class SkyFleetController:
             d = hypot(hx - x, hy - y)
             if d < bd:
                 best, bd = h, d
+        return best
+
+    def wait_power(self, h, k):
+        """Ticks until hub h has power again, if it is dark at tick k."""
+        if h is not None:
+            for a, e in self.outs[h]:
+                if a - 3 <= k <= e:
+                    return min(e, END) - k + 1 if k < END else 0
+        return 0
+
+    def end_hub(self, D, x, y, k):
+        """Closest hub to finish at, unless a blackout there makes a slightly farther one better."""
+        best, bc = None, 1e9
+        for h in self.hub_ids:
+            hx, hy = self.hubs[h]
+            n = max(0.0, hypot(hx - x, hy - y) - 25.0) / D.speed
+            c = n + 0.5 * self.wait_power(h, int(k + n)) if self.outs[h] else n
+            if c < bc:
+                best, bc = h, c
         return best
 
     def charge_ticks(self, h, k, amount):
@@ -483,7 +516,7 @@ class SkyFleetController:
             q += 1
             load -= o["weight"]
         if end is None:
-            end = self.near_hub(x, y)
+            end = self.end_hub(D, x, y, q)
         hx, hy = self.hubs[end]
         f = self.leg(D, x, y, q, hx, hy, R_DOCK, load)
         if f is None:
@@ -519,6 +552,10 @@ class SkyFleetController:
         s = self.segment(D, x, y, k, b, dock, seq, load, end, need_load)
         if s is None and end is not None:
             s = self.segment(D, x, y, k, b, dock, seq, load, None, need_load)
+            if s is None:
+                s = self.segment(D, x, y, k, b, dock, seq, load, self.near_hub(seq[-1]["x"], seq[-1]["y"]) if seq else end, need_load)
+        elif s is None and seq:
+            s = self.segment(D, x, y, k, b, dock, seq, load, self.near_hub(seq[-1]["x"], seq[-1]["y"]), need_load)
         if s is not None:
             val = -s[7] * P["nfz_pts"]
             for o, tt in zip(seq, s[1]):
@@ -563,7 +600,7 @@ class SkyFleetController:
                     for o, tt in zip(head, a[1]):
                         val += self.worth(o, tt + a[0], a[9])
                     r = (val, a[2], a[3], a[4], a[5], a[6], a[8], (a[0], a[10], m, j))
-                sc = r[0] - r[1] * self.mu
+                sc = r[0] - r[1] * D.mu - self.wait_power(r[6], r[1]) * self.mu_c
                 if best is None or sc > best[0] + 1e-9:
                     best = (sc, r)
         return best[1] if best else None
@@ -608,13 +645,13 @@ class SkyFleetController:
                 if r is None:
                     return (BAD, None) if want else BAD
                 step = ("load", r[7])
-                total -= P["stop"] * self.mu
+                total -= P["stop"] * D.mu
             if first is None:
                 first = step
             total += r[0]
             k, x, y, b, dock = r[1], r[2], r[3], r[4], r[6]
             used += r[5]
-        total -= self.mu * (min(k, END) - self.t) + self.mu_c * (D.b - b) / 9.0 + P["eb"] * used
+        total -= D.mu * (min(k, END) - self.t) + self.mu_c * ((D.b - b) / 9.0 + self.wait_power(dock, k)) + P["eb"] * used
         return (total, first) if want else total
 
     # --------------------------------------------------------------- planning
@@ -798,6 +835,22 @@ class SkyFleetController:
         return best, br
 
     # ----------------------------------------------------------------- acting
+    def safe_hub(self, D, prefer=None):
+        """Hub to land at from here, chosen by simulated battery cost instead of plain distance."""
+        opts = []
+        for h in self.hub_ids:
+            hx, hy = self.hubs[h]
+            f, _ = self.best_fly(D, D.x, D.y, self.t, hx, hy, R_DOCK, D.load)
+            if f is not None:
+                left = D.b - f[1]
+                opts.append((f[0] + 0.5 * self.wait_power(h, self.t + f[0]) + 6 * f[4] - (3 if h == prefer else 0), -left, h))
+        if not opts:
+            return self.near_hub(D.x, D.y)
+        ok = [o for o in opts if -o[1] >= 2.5]
+        if ok:
+            return min(ok)[2]
+        return min(opts, key=lambda o: o[1])[2]
+
     def move(self, D, tx, ty, r, tag):
         f, avoid = self.best_fly(D, D.x, D.y, self.t, tx, ty, r, D.load)
         sp = D.speed
@@ -830,7 +883,7 @@ class SkyFleetController:
                 # cannot finish: get to the closest hub and recharge
                 if D.dock:
                     return self.charge(D, D.dock, "charge_stuck")
-                return self.to_hub(D, self.near_hub(D.x, D.y), "safe_rtb")
+                return self.to_hub(D, self.safe_hub(D), "safe_rtb")
             if first is not None:
                 kind, info = first[0], first[1]
                 c, need, via, j = info
@@ -846,20 +899,113 @@ class SkyFleetController:
                         return self.to_hub(D, via, "via_" + via)
                     return self.charge(D, via)
                 if not seq:
-                    return self.to_hub(D, self.near_hub(D.x, D.y), "rtb")
+                    return self.to_hub(D, self.safe_hub(D), "rtb")
                 o = seq[0]
                 if hypot(o["x"] - D.x, o["y"] - D.y) <= 19.99:
                     return {"type": "DELIVER", "drone_id": D.id, "order_id": o["id"], "debug_label": "drop_" + o["priority"][:4]}
                 return self.move(D, o["x"], o["y"], R_DROP, "to_" + o["id"])
+        if not D.cargo and D.id in self.jobs and (D.dock or self.t < END - 30):
+            kind, what = self.jobs[D.id]
+            if kind == "scan":
+                z = self.zones[what]
+                return self.move(D, z["x"], z["y"], D.sensor - 3.0, "scan_" + what)
+            return self.to_hub(D, what, "shift_" + what)
         if D.dock:
             return self.charge(D, D.dock)
-        h = self.near_hub(D.x, D.y)
+        h = self.safe_hub(D)
         hx, hy = self.hubs[h]
         f, _ = self.best_fly(D, D.x, D.y, self.t, hx, hy, R_DOCK, D.load)
         rest = END - self.t
         if (f is None or f[1] + 1.0 > D.b or f[0] >= rest) and D.b > 0.6 * rest + 0.5:
             return {"type": "IDLE", "drone_id": D.id, "debug_label": "hover_end"}
         return self.to_hub(D, h, "rtb")
+
+    def idle_jobs(self, live, state):
+        """Give drones without a route something useful: scan a recon zone, or wait where demand is."""
+        t = self.t
+        jobs = {}
+        idle = [D for D in live if not self.routes.get(D.id) and not D.cargo]
+        free = {D.id for D in idle}
+        self.going = {i: h for i, h in self.going.items() if i in free}
+        if not idle:
+            return jobs
+        up = {z["id"] for z in state["recon_zones"]}
+        for zid in sorted(self.zones):
+            z = self.zones[zid]
+            if zid not in up and z["active_tick"] <= t:
+                continue
+            if z["expire_tick"] < t or t > 205:
+                continue
+            best = None
+            for D in idle:
+                if D.id in jobs:
+                    continue
+                d = hypot(z["x"] - D.x, z["y"] - D.y)
+                n = math.ceil(max(0.0, d - D.sensor + 2.0) / D.speed)
+                if z["active_tick"] > t + n:
+                    continue
+                f = self.leg(D, D.x, D.y, t, z["x"], z["y"], D.sensor - 3.0, 0.0)
+                if f is None or t + f[0] > z["expire_tick"]:
+                    continue
+                h = self.near_hub(f[2], f[3])
+                g = self.leg(D, f[2], f[3], t + f[0], self.hubs[h][0], self.hubs[h][1], R_DOCK, 0.0)
+                if g is None or (f[1] + g[1]) * 1.05 + 5.0 > D.b or f[4] + g[4]:
+                    continue
+                c = f[0] + 0.5 * g[0] + (6 if D.cls != "SCOUT" else 0)
+                if best is None or c < best[0]:
+                    best = (c, D.id)
+            if best and best[0] <= P["recon"]:
+                jobs[best[1]] = ("scan", zid)
+        if not P["idle"] or t > 195:
+            return jobs
+        cover = {h: [0.0, 0.0, 0.0] for h in self.hub_ids}
+
+        def add(h, D, w):
+            for c in range(3):
+                if D.cap >= (1.0, 7.0, 8.0)[c]:
+                    cover[h][c] += w
+
+        for D in live:
+            if self.routes.get(D.id):
+                last = self.routes[D.id][-1][1]
+                x, y = (last[-1]["x"], last[-1]["y"]) if last else (D.x, D.y)
+                add(self.near_hub(x, y), D, 0.5)
+        for D in sorted(idle, key=lambda q: (-q.cap, q.id)):
+            if D.id in jobs:
+                continue
+            if not D.dock:  # already flying: keep the destination, it was checked at launch
+                h = self.safe_hub(D, self.going.get(D.id))
+                self.going[D.id] = h
+                add(h, D, 1.0)
+                jobs[D.id] = ("shift", h)
+                continue
+            here = D.dock
+            best = None
+            for h in self.hub_ids:
+                u = 0.0
+                for c in range(3):
+                    if D.cap >= (1.0, 7.0, 8.0)[c]:
+                        u += self.demand[h][c] * P["decay"] ** cover[h][c]
+                hx, hy = self.hubs[h]
+                n = max(0.0, hypot(hx - D.x, hy - D.y) - 25.0) / D.speed
+                u *= max(0.0, 1.0 - n * P["shift"])
+                if h != here:
+                    u *= 0.85
+                    if any(a - 8 <= t + n <= e for a, e in self.outs[h]) and D.b < 0.8 * D.bmax:
+                        u *= 0.3
+                    f = self.leg(D, D.x, D.y, t, hx, hy, R_DOCK, 0.0)
+                    if f is None or f[1] * 1.05 + 4.0 > D.b or f[4] or (D.dock and D.b - f[1] < 0.35 * D.bmax):
+                        u = -1.0
+                if best is None or u > best[0] + 1e-12:
+                    best = (u, h)
+            h = best[1]
+            add(h, D, 1.0)
+            if h != D.dock:
+                jobs[D.id] = ("shift", h)
+                self.going[D.id] = h
+            else:
+                self.going.pop(D.id, None)
+        return jobs
 
     def decide(self, state: dict) -> list[dict]:
         self.forecast(state)
@@ -870,6 +1016,7 @@ class SkyFleetController:
         for o in state["orders"]:
             if o["id"] not in self.seen:
                 self.seen[o["id"]] = o["base_reward"] * PW[o["priority"]]
+                self.demand[o["hub_id"]][0 if o["weight"] <= 4.0 else (1 if o["weight"] <= 7.5 else 2)] += self.seen[o["id"]]
         total = sum(self.seen.values()) + max(0.0, 1.0 - t / 205.0) * P["prior"]
         self.unit = 1.0 / max(1.0, total)
         self.ew = P["ew"]
@@ -895,6 +1042,7 @@ class SkyFleetController:
             D.speed, D.cap, D.bmax, D.base, D.sensor, _ = SPECS[D.cls]
             D.x, D.y, D.b, D.load = d["x"], d["y"], d["battery"], d["payload_weight"]
             D.cargo = list(d["cargo"])
+            D.mu = self.mu * P["k" + D.cls[0]]
             D.dock = None
             h = self.near_hub(D.x, D.y)
             if hypot(self.hubs[h][0] - D.x, self.hubs[h][1] - D.y) <= 24.99:
@@ -905,4 +1053,5 @@ class SkyFleetController:
         self.plan(live, orders)
         self.exact = True
         self.memo = {}
+        self.jobs = self.idle_jobs(live, state)
         return [self.act(D) for D in live]
