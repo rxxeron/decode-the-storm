@@ -43,7 +43,8 @@ P = {
     "shift": 0.04,     # discount per tick of repositioning flight
     "recon": 22.0,     # longest detour accepted for a recon scan
     "quiet": 1,        # local-search rounds on ticks where nothing changed
-    "ecap": 100000,    # route scorings allowed per tick
+    "ecap": 700,       # route scorings after which the search stops for this tick
+    "budget": 60000,   # route scorings per game before the search is throttled
     "maxseq": 5,
     "trips": 3,        # trips planned ahead per drone
     "zfix": 1,
@@ -71,6 +72,8 @@ R_DOCK = 24.6
 END = 240
 BAD = -1e9
 hypot = math.hypot
+sqrt = math.sqrt
+ceil = math.ceil
 
 
 def seg_hits(x1, y1, x2, y2, cx, cy, r):
@@ -151,6 +154,7 @@ class SkyFleetController:
         self.scale = {}
         self.asked = {}
         self.last = None
+        self.spent = 0
         self.queue = {}
         self.demand = {h: [500.0, 300.0, 300.0] for h in self.hub_ids}  # value seen per hub by cargo size
         self.legs = {}
@@ -307,7 +311,7 @@ class SkyFleetController:
                 ac = math.atan2(cy - y, cx - x)
                 if dc > cr + 0.01:
                     off = math.asin(cr / dc) + 0.004
-                    L = math.sqrt(dc * dc - cr * cr)
+                    L = sqrt(dc * dc - cr * cr)
                 else:
                     off = math.pi / 2 + min(1.2, 0.12 + (cr - dc) / 12.0)
                     L = speed
@@ -337,7 +341,7 @@ class SkyFleetController:
         if cross2 >= speed * speed:
             net = 0.5
         else:
-            net = along + math.sqrt(speed * speed - cross2)
+            net = along + sqrt(speed * speed - cross2)
         net = min(max(net, 0.5), go)
         ax, ay = x + net * ux - wx, y + net * uy - wy
         return min(1000.0, max(0.0, ax)), min(1000.0, max(0.0, ay))
@@ -434,23 +438,37 @@ class SkyFleetController:
             return 0, 0.0, x, y, 0
         ux, uy = dx / dist, dy / dist
         sp2 = D.speed * D.speed
-        n = 0
-        left = rem
-        q = k
-        while True:
-            wx, wy = self.wind[q]
-            al = wx * ux + wy * uy
-            v = al + math.sqrt(sp2 - (wx * wx + wy * wy - al * al))
-            c = self.chg[q] - q
-            m = math.ceil((left - 0.35) / v)
-            if m <= c:
-                n += m
-                break
-            n += c
-            left -= c * v
-            q += c
-            if n > 60:
-                return None
+        wx, wy = self.wind[k]
+        al = wx * ux + wy * uy
+        side = sp2 - (wx * wx + wy * wy - al * al)
+        v = al + sqrt(side) if side > 0.0 else 0.0
+        if v < 1.0:  # the wind is stronger than the drone in this direction
+            return None
+        n = ceil((rem - 0.35) / v)
+        c = self.chg[k] - k
+        if n > c:  # the wind changes on the way
+            left = rem - c * v
+            n = c
+            q = k + c
+            while True:
+                wx, wy = self.wind[q]
+                al = wx * ux + wy * uy
+                side = sp2 - (wx * wx + wy * wy - al * al)
+                v = al + sqrt(side) if side > 0.0 else 0.0
+                if v < 1.0:
+                    return None
+                c = self.chg[q] - q
+                m = ceil((left - 0.35) / v)
+                if m <= c:
+                    n += m
+                    break
+                n += c
+                left -= c * v
+                q += c
+                if n > 60:
+                    return None
+        if n > 85:  # hopeless headwind
+            return None
         ex, ey = x + ux * rem, y + uy * rem
         hit = None
         t2 = k + n
@@ -460,7 +478,9 @@ class SkyFleetController:
                 break
         for pos in self.storms:
             cx, cy, cr = pos[k + n // 2]
-            if hypot(cx - 0.5 * (x + ex), cy - 0.5 * (y + ey)) > 0.5 * rem + cr + 5.0 * n + 25.0:
+            mx, my = cx - 0.5 * (x + ex), cy - 0.5 * (y + ey)
+            far = 0.5 * rem + cr + 5.0 * n + 25.0
+            if mx * mx + my * my > far * far:
                 continue
             al = ((cx - x) * ux + (cy - y) * uy) / rem  # where along the leg we pass the storm
             cx, cy, cr = pos[k + int(n * min(1.0, max(0.0, al)))]
@@ -492,7 +512,7 @@ class SkyFleetController:
             if da > cr and db > cr:
                 c = ((x - cx) * (ex - cx) + (y - cy) * (ey - cy)) / (da * db)
                 th = math.acos(max(-1.0, min(1.0, c))) - math.acos(cr / da) - math.acos(cr / db)
-                det = math.sqrt(da * da - cr * cr) + math.sqrt(db * db - cr * cr) + cr * max(0.0, th) - rem
+                det = sqrt(da * da - cr * cr) + sqrt(db * db - cr * cr) + cr * max(0.0, th) - rem
                 det = max(0.0, det)
             if zone:
                 inside = 0
@@ -510,7 +530,7 @@ class SkyFleetController:
                 add += det if det < 1e8 else 0.0
             else:
                 h = abs((ey - y) * cx - (ex - x) * cy + ex * y - ey * x) / max(1e-6, rem)
-                chord = 2.0 * math.sqrt(max(0.0, cr * cr - h * h))
+                chord = 2.0 * sqrt(max(0.0, cr * cr - h * h))
                 chord = min(chord, rem)
                 slow = chord * 0.7
                 burn = 1.4 * (chord / D.speed + 1.0) * (D.base + 0.12 * load + 0.035 * D.speed)
@@ -519,7 +539,7 @@ class SkyFleetController:
                     en += burn
                 else:
                     add += det
-        m = math.ceil(add / D.speed) if add > 0.25 * D.speed else 0
+        m = ceil(add / D.speed) if add > 0.25 * D.speed else 0
         return n + m, en + add / D.speed * (D.base + 0.12 * load) + 0.035 * add, ex, ey, hits
 
     def hover_cost(self, x, y, k):
@@ -583,7 +603,7 @@ class SkyFleetController:
 
     def charge_ticks(self, h, k, amount):
         """Ticks to gain `amount` battery at hub h from tick k, counting blackouts."""
-        n = math.ceil(amount / 9.0 - 1e-6)
+        n = ceil(amount / 9.0 - 1e-6)
         if n <= 0:
             return 0
         if P["padq"] and h in self.queue:
@@ -982,6 +1002,8 @@ class SkyFleetController:
             cap = P["iters"]  # a new order or hazard, or a drone just became free
         else:
             cap = P["quiet"]
+        if self.spent > P["budget"] * (t + 20) / 240.0:
+            cap = min(cap, 2)
         self.last = (news, idle)
         for it in range(cap):
             if self.work > P["cap"] or self.evals > P["ecap"]:
@@ -1207,7 +1229,7 @@ class SkyFleetController:
                 if D.id in jobs:
                     continue
                 d = hypot(z["x"] - D.x, z["y"] - D.y)
-                n = math.ceil(max(0.0, d - D.sensor + 2.0) / D.speed)
+                n = ceil(max(0.0, d - D.sensor + 2.0) / D.speed)
                 if z["active_tick"] > t + n:
                     continue
                 f = self.leg(D, D.x, D.y, t, z["x"], z["y"], D.sensor - 3.0, 0.0)
@@ -1369,7 +1391,7 @@ class SkyFleetController:
         for D in live:  # who is already parked at each hub and how long they still charge
             if D.dock and D.b < 0.8 * D.bmax:
                 goal = self.asked.get(D.id, 0.6 * D.bmax) if self.routes.get(D.id) else 0.6 * D.bmax
-                w = math.ceil(max(0.0, goal - D.b) / 9.0)
+                w = ceil(max(0.0, goal - D.b) / 9.0)
                 if w:
                     self.queue[D.dock].append((D.id, w))
         self.exact = False
@@ -1380,6 +1402,7 @@ class SkyFleetController:
             mean = sum(u.values()) / len(u)
             self.pull[c] = {h: fade2 * (v / mean - 1.0) for h, v in u.items()}
         self.plan(live, orders)
+        self.spent += self.evals
         for D in live:  # ticks spent parked with nothing to do
             idle = D.dock and not self.routes.get(D.id) and not D.cargo and D.b >= 0.9 * D.bmax
             self.waits[D.id] = self.waits.get(D.id, 0) + 1 if idle else 0
