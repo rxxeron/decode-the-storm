@@ -39,6 +39,7 @@ P = {
     "idle": 0,         # move idle drones toward demand
     "decay": 0.4,      # how fast extra cover at a hub loses value
     "shift": 0.04,     # discount per tick of repositioning flight
+    "more": 0.05,      # preference for one more drone when drafting
     "recon": 22.0,     # longest detour accepted for a recon scan
     "quiet": 1,        # local-search rounds on ticks where nothing changed
     "ecap": 700,       # route scorings after which the search stops for this tick
@@ -108,7 +109,7 @@ class SkyFleetController:
                     if cost > budget or a + b + c == 0:
                         continue
                     gap = abs(80 * a / budget - share[0]) + abs(110 * b / budget - share[1]) + abs(150 * c / budget - share[2])
-                    gap += 1.5 * (budget - cost) / budget
+                    gap += 1.5 * (budget - cost) / budget - P["more"] * (a + b + c)
                     if best is None or gap < best[0] - 1e-9:
                         best = (gap, a, b, c)
         _, a, b, c = best
@@ -1076,6 +1077,26 @@ class SkyFleetController:
         return best, br
 
     # ----------------------------------------------------------------- acting
+    def last_drop(self, D, route, h):
+        """No hub is within reach: deliver what we can first, which also makes the drone lighter."""
+        hx, hy = self.hubs[h]
+        f, _ = self.best_fly(D, D.x, D.y, self.t, hx, hy, R_DOCK, D.load)
+        if f is not None and f[1] + 0.5 <= D.b:
+            return None
+        best = None
+        for o in route[0][1]:
+            g, _ = self.best_fly(D, D.x, D.y, self.t, o["x"], o["y"], R_DROP, D.load)
+            if g is None or g[4] or g[1] + 1.0 > D.b or self.worth(o, self.t + g[0], self.t) <= 0.0:
+                continue
+            if best is None or g[1] < best[0]:
+                best = (g[1], o)
+        if best is None:
+            return None
+        o = best[1]
+        if hypot(o["x"] - D.x, o["y"] - D.y) <= 19.99:
+            return {"type": "DELIVER", "drone_id": D.id, "order_id": o["id"], "debug_label": "drop_last"}
+        return self.move(D, o["x"], o["y"], R_DROP, "last_" + o["id"])
+
     def in_zone(self, x, y, k):
         for z in self.zlist:
             if z[3] <= k <= z[4] and hypot(x - z[0], y - z[1]) <= z[2]:
@@ -1195,6 +1216,10 @@ class SkyFleetController:
                 # a drop that now means breaking into a no-fly zone may cost more than it pays
                 o = route[0][1][0]
                 f = self.leg(D, D.x, D.y, self.t, o["x"], o["y"], R_DROP, D.load)
+                if D.dock and f is not None and f[4] and self.in_zone(D.x, D.y, self.t):
+                    pays = sum([self.worth(q, self.t + f[0], self.t) for q in route[0][1]])
+                    if f[4] * K_NFZ > pays:
+                        return self.charge(D, D.dock, "wait_zone")
                 if f is None or f[4] or any(a <= self.t + f[0] + 1 and self.t <= e and hypot(zx - f[2], zy - f[3]) <= zr for zx, zy, zr, a, e in self.zlist):
                     alt = [(None, route[0][1][1:])] + route[1:]
                     v2, first2 = self.score(D, alt, True)
@@ -1207,7 +1232,7 @@ class SkyFleetController:
                 if D.dock:
                     return self.charge(D, D.dock, "charge_stuck")
                 h = self.safe_hub(D)
-                return self.wait_outside(D, h) or self.to_hub(D, h, "safe_rtb")
+                return self.last_drop(D, route, h) or self.wait_outside(D, h) or self.to_hub(D, h, "safe_rtb")
             if first is not None:
                 kind, info = first[0], first[1]
                 c, need, via, j = info
@@ -1296,6 +1321,8 @@ class SkyFleetController:
                 if D.id in jobs:
                     continue
                 d = hypot(z["x"] - D.x, z["y"] - D.y)
+                if D.dock and d <= D.sensor - 1.0:
+                    continue
                 n = ceil(max(0.0, d - D.sensor + 2.0) / D.speed)
                 if z["active_tick"] > t + n:
                     continue
