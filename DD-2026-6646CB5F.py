@@ -511,8 +511,7 @@ class SkyFleetController:
                 mx, my = z[0] - midx, z[1] - midy
                 far = half + z[2] + 3.5
                 if mx * mx + my * my <= far * far and seg_hits(x, y, ex, ey, z[0], z[1], z[2] + 3.0):
-                    hit = [(z[0], z[1], z[2] + 3.0, z)]
-                    break
+                    hit = (hit or []) + [(z[0], z[1], z[2] + 3.0, z)]
         for pos in self.storms:
             cx, cy, cr = pos[k + n // 2]
             mx, my = cx - midx, cy - midy
@@ -1077,6 +1076,43 @@ class SkyFleetController:
         return best, br
 
     # ----------------------------------------------------------------- acting
+    def in_zone(self, x, y, k):
+        for z in self.zlist:
+            if z[3] <= k <= z[4] and hypot(x - z[0], y - z[1]) <= z[2]:
+                return True
+        return False
+
+    def wait_outside(self, D, h):
+        """The way to hub h is closed by a no-fly zone: hover until it opens, if the battery allows."""
+        t = self.t
+        hx, hy = self.hubs[h]
+        f, _ = self.best_fly(D, D.x, D.y, t, hx, hy, R_DOCK, D.load)
+        if f is not None and not f[4]:
+            return None
+        ends = [e for a, e in self.shut[h] if a <= t + 25 and e >= t]
+        if not ends or self.in_zone(D.x, D.y, t):
+            return None
+        go = max(ends) + 1
+        need = 1.5
+        for k in range(t, min(go, END)):
+            need += 0.6
+            for pos in self.storms:
+                cx, cy, cr = pos[k]
+                if hypot(D.x - cx, D.y - cy) <= cr + 2.0:
+                    need += 0.84
+                    break
+            for z in self.zlist:
+                if z[3] <= k <= z[4] and hypot(D.x - z[0], D.y - z[1]) <= z[2] + 1.0:
+                    return None  # this spot closes too
+        if go < END:
+            f, _ = self.best_fly(D, D.x, D.y, go, hx, hy, R_DOCK, D.load)
+            if f is None or f[4]:
+                return None
+            need += f[1]
+        if need > D.b:
+            return None
+        return {"type": "IDLE", "drone_id": D.id, "debug_label": "wait_zone_" + h}
+
     def safe_hub(self, D, prefer=None):
         """Hub to land at from here, chosen by simulated battery cost instead of plain distance."""
         opts = []
@@ -1170,7 +1206,8 @@ class SkyFleetController:
                 # cannot finish: get to the closest hub and recharge
                 if D.dock:
                     return self.charge(D, D.dock, "charge_stuck")
-                return self.to_hub(D, self.safe_hub(D), "safe_rtb")
+                h = self.safe_hub(D)
+                return self.wait_outside(D, h) or self.to_hub(D, h, "safe_rtb")
             if first is not None:
                 kind, info = first[0], first[1]
                 c, need, via, j = info
@@ -1178,6 +1215,12 @@ class SkyFleetController:
                 if D.dock and (c > 0 or need > D.b + 1e-6) and D.b < D.bmax - 0.01:
                     return self.charge(D, D.dock)
                 h, seq = route[0]
+                if D.dock and not D.cargo and self.shut[D.dock] and self.in_zone(D.x, D.y, self.t + 1):
+                    # parked safely inside an active no-fly zone: do not break out of it
+                    tx, ty = (seq[0]["x"], seq[0]["y"]) if kind == "load" else self.hubs[via or first[2]]
+                    f, _ = self.best_fly(D, D.x, D.y, self.t + (kind == "load"), tx, ty, R_DROP if kind == "load" else R_DOCK, 0.0)
+                    if f is None or f[4]:
+                        return self.charge(D, D.dock, "wait_zone")
                 if kind == "goto":
                     go = via or first[2]
                     return self.to_hub(D, go, "to_" + go, (seq[0]["x"], seq[0]["y"]) if seq and go == h else None)
@@ -1212,7 +1255,7 @@ class SkyFleetController:
         rest = END - self.t
         if (f is None or f[1] + 1.0 > D.b or f[0] >= rest) and D.b > self.hover_cost(D.x, D.y, self.t):
             return {"type": "IDLE", "drone_id": D.id, "debug_label": "hover_end"}
-        return self.to_hub(D, h, "rtb")
+        return self.wait_outside(D, h) or self.to_hub(D, h, "rtb")
 
     def idle_jobs(self, live, state):
         """Give drones without a route something useful: scan a recon zone, or wait where demand is."""
